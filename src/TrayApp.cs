@@ -25,6 +25,9 @@ namespace BatteryInfo
         readonly Thread worker;
         volatile bool exiting;
         List<DeviceBattery> current = new List<DeviceBattery>();
+        readonly BatteryHistory history = new BatteryHistory(
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"BatteryInfo\history.csv"),
+            SettingsKey + @"\Devices");
 
         public TrayApp()
         {
@@ -46,7 +49,7 @@ namespace BatteryInfo
             menu.Opening += delegate { RebuildDeviceItems(); };
 
             LoadHidden();
-            watcher = new DeviceWatcher(OnDeviceChange);
+            watcher = new DeviceWatcher(OnDeviceChange, delegate { history.Close(DateTime.UtcNow); });
 
             worker = new Thread(Loop) { IsBackground = true, Name = "poll" };
             worker.Start();
@@ -82,6 +85,15 @@ namespace BatteryInfo
             catch { }
         }
 
+        /// <summary>У v1.0.0 ключем Logitech був номер слота — переносимо налаштування на новий ключ.</summary>
+        void MigrateHidden(List<DeviceBattery> devices)
+        {
+            bool changed = false;
+            foreach (DeviceBattery d in devices)
+                if (d.LegacyKey != null && hidden.Remove(d.LegacyKey)) { hidden.Add(d.Key); changed = true; }
+            if (changed) SaveHidden();
+        }
+
         /// <summary>Підключили/відключили пристрій — оновлюємось швидше, ніж за таймером.</summary>
         void OnDeviceChange()
         {
@@ -97,16 +109,18 @@ namespace BatteryInfo
 
         sealed class DeviceWatcher : NativeWindow
         {
-            const int WM_DEVICECHANGE = 0x0219;
-            readonly Action callback;
-            public DeviceWatcher(Action cb)
+            const int WM_DEVICECHANGE = 0x0219, WM_ENDSESSION = 0x0016;
+            readonly Action callback, sessionEnd;
+            public DeviceWatcher(Action cb, Action onSessionEnd)
             {
                 callback = cb;
+                sessionEnd = onSessionEnd;
                 CreateHandle(new CreateParams());
             }
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == WM_DEVICECHANGE) callback();
+                if (m.Msg == WM_ENDSESSION && m.WParam != IntPtr.Zero) sessionEnd(); // вимкнення Windows
                 base.WndProc(ref m);
             }
         }
@@ -119,7 +133,12 @@ namespace BatteryInfo
                 try { all.AddRange(BluetoothBattery.Read()); } catch { }
                 try { all.AddRange(LogitechBattery.Read()); } catch { }
                 if (exiting) return;
-                ui.Post(delegate { Apply(all); }, null);
+                ui.Post(delegate
+                {
+                    MigrateHidden(all);
+                    history.Observe(all, DateTime.UtcNow);
+                    Apply(all);
+                }, null);
                 wake.WaitOne(PollSeconds * 1000);
             }
         }
@@ -159,10 +178,13 @@ namespace BatteryInfo
             ni.Icon = MakeIcon(d);
             if (old != null) { DestroyIcon(old.Handle); old.Dispose(); }
 
-            string text = d.Name + ": " + d.Percent + "%";
-            if (d.Charging) text += " (заряджається)";
-            if (d.Stale) text += "\nостанні дані " + d.LastSeen.ToString("HH:mm");
-            ni.Text = text.Length > 63 ? text.Substring(0, 63) : text;
+            string info = ": " + d.Percent + "%";
+            if (d.Charging) info += " (заряджається)";
+            if (d.Stale) info += "\nдані за " + d.LastSeen.ToString("HH:mm");
+            if (!d.Charging) info += "\nПісля зарядки: " + history.SinceCharge(d.Key, DateTime.UtcNow);
+            // підказка вміщує 63 символи: за потреби скорочуємо назву, а не дані
+            int room = 63 - info.Length;
+            ni.Text = (d.Name.Length > room ? d.Name.Substring(0, room - 1) + "…" : d.Name) + info;
         }
 
         void CheckThresholds(NotifyIcon ni, DeviceBattery d)
@@ -200,6 +222,9 @@ namespace BatteryInfo
                     Apply(current);
                 };
                 menu.Items.Insert(pos++, item);
+                if (!d.Charging)
+                    menu.Items.Insert(pos++, new ToolStripMenuItem("Після зарядки: " + history.Details(d.Key, DateTime.UtcNow))
+                        { Enabled = false, Tag = "dev" });
             }
             if (current.Count == 0)
                 menu.Items.Insert(pos, new ToolStripMenuItem("Пристроїв не знайдено") { Enabled = false, Tag = "dev" });
@@ -372,6 +397,7 @@ namespace BatteryInfo
         void Quit()
         {
             exiting = true;
+            history.Close(DateTime.UtcNow);
             wake.Set();
             foreach (var ni in icons.Values) { ni.Visible = false; ni.Dispose(); }
             icons.Clear();

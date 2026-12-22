@@ -21,7 +21,15 @@ The device type (headphones / mouse / keyboard / other) is detected automaticall
 
 - Connect a device and its icon appears on its own (refreshes on device changes and every 60 s). Disconnect — the icon disappears.
 - Notifications at 15% and 5%.
+- The tooltip and menu show the time since the last charge; the menu also shows how long the device was connected and how many percent it used.
 - Right-click an icon: list of detected devices (checkbox = show its icon, remembered between runs), *Refresh now*, *Run at Windows startup*, *Exit*.
+
+## Time since charge and history
+
+- **Logitech** devices report charging, so the time is exact. **Bluetooth** gives no such flag: a charge is inferred from a rise in level (5% or more; for devices that report in 10% steps, 20% or more, or reaching 100%), and the time is marked `~`. This also catches charging while the PC was off.
+- Until the app has seen a charge, it shows "ще невідомо" (not known yet).
+- History goes to `%LOCALAPPDATA%\BatteryInfo\history.csv` (local only): one row per level change, connect, disconnect and charge. It opens in Excel, and deleting it doesn't reset the counter.
+- `active_min_since_charge` is minutes connected since the charge (excluding PC and device sleep). If the same percentage lasts fewer minutes as months go by, the battery is probably losing capacity. This is an estimate, not a measurement.
 
 ## Install
 

@@ -13,7 +13,9 @@ namespace BatteryInfo
     public static class LogitechBattery
     {
         const ushort VendorLogitech = 0x046D;
-        const byte SwId = 0x07;
+        // Мітка запиту, яку пристрій повертає у відповіді. Міняємо щоразу (8..15), щоб запізнілу
+        // відповідь на попередній запит (мишка прокидалась) не прийняти за відповідь на поточний.
+        static byte swId = 0x0F;
 
         // ---- Win32 ----
         [StructLayout(LayoutKind.Sequential)]
@@ -77,10 +79,12 @@ namespace BatteryInfo
             readonly SafeFileHandle handle;
             readonly IntPtr ov, ev, buf;
             const int Len = 20;
+            public readonly string Path;
 
-            public Channel(SafeFileHandle h)
+            public Channel(SafeFileHandle h, string path)
             {
                 handle = h;
+                Path = path;
                 ev = CreateEventW(IntPtr.Zero, true, false, null);
                 ov = Marshal.AllocHGlobal(32);
                 buf = Marshal.AllocHGlobal(Len);
@@ -185,14 +189,15 @@ namespace BatteryInfo
             // HID++ long: vendor page 0xFF00, usage 0x02, звіт 20 байт
             if (rc == 0 || caps.UsagePage != 0xFF00 || caps.OutputReportByteLength != 20 || caps.InputReportByteLength != 20)
             { h.Dispose(); return null; }
-            return new Channel(h);
+            return new Channel(h, path);
         }
 
         // ---- HID++ 2.0 ----
         static byte[] Transact(Channel ch, byte dev, byte feat, byte fn, params byte[] args)
         {
+            swId = (byte)(swId >= 0x0F ? 0x08 : swId + 1);
             byte[] req = new byte[20];
-            req[0] = 0x11; req[1] = dev; req[2] = feat; req[3] = (byte)((fn << 4) | SwId);
+            req[0] = 0x11; req[1] = dev; req[2] = feat; req[3] = (byte)((fn << 4) | swId);
             for (int i = 0; i < args.Length && i < 16; i++) req[4 + i] = args[i];
             Program.Log("  tx dev=" + dev + " feat=" + feat + " fn=" + fn);
             if (!ch.Write(req)) { Program.Log("  write failed"); return null; }
@@ -209,16 +214,19 @@ namespace BatteryInfo
                 if (r[1] != dev) continue;
                 // помилка HID++ 2.0 або 1.0
                 if ((r[2] == 0xFF || r[2] == 0x8F) && r[3] == feat) return null;
-                if (r[2] == feat && (r[3] >> 4) == fn && (r[3] & 0x0F) == SwId) return r;
+                if (r[2] == feat && (r[3] >> 4) == fn && (r[3] & 0x0F) == swId) return r;
             }
         }
 
+        // Кеші прив'язані до слота (приймач + номер), бо індекси фіч у різних пристроїв різні.
         static readonly Dictionary<string, int> FeatureCache = new Dictionary<string, int>();
+
+        static string SlotOf(Channel ch, byte dev) { return ch.Path + "|" + dev; }
 
         /// <summary>Індекс фічі; -1 = пристрій її не підтримує; -2 = пристрій не відповів.</summary>
         static int FindFeature(Channel ch, byte dev, ushort id, int attempts)
         {
-            string ck = dev + ":" + id;
+            string ck = SlotOf(ch, dev) + ":" + id;
             int cached;
             if (FeatureCache.TryGetValue(ck, out cached)) return cached;
 
@@ -241,6 +249,38 @@ namespace BatteryInfo
                 if (r != null) return r;
             }
             return null;
+        }
+
+        /// <summary>
+        /// Унікальний ID самого пристрою (feature 0x0003: unitId + modelId), не залежить від слота й приймача.
+        /// false = пристрій не відповів; id = null — відповів, але такого ID не має.
+        /// Індекс фічі навмисно не кешуємо: так помічаємо, що в слот спарили інший пристрій.
+        /// </summary>
+        static bool ReadUnitId(Channel ch, byte dev, int attempts, out string id)
+        {
+            id = null;
+            FeatureCache.Remove(SlotOf(ch, dev) + ":" + 0x0003);
+            int f = FindFeature(ch, dev, 0x0003, attempts);
+            if (f == -2) return false;
+            if (f < 0) return true;
+            byte[] r = TransactRetry(ch, dev, (byte)f, 0, attempts);
+            if (r == null) return false;
+            // r[4] — кількість сутностей, r[5..8] — unitId, r[9..10] — транспорти, r[11..16] — modelId
+            if (r[5] == 0 && r[6] == 0 && r[7] == 0 && r[8] == 0) return true;
+            id = BitConverter.ToString(r, 5, 4).Replace("-", "") + "-" + BitConverter.ToString(r, 11, 6).Replace("-", "");
+            return true;
+        }
+
+        /// <summary>У слоті тепер інший пристрій — забуваємо все, що знали про попередній.</summary>
+        static void ForgetSlot(string slot, HashSet<string> seen)
+        {
+            foreach (string k in new List<string>(FeatureCache.Keys))
+                if (k.StartsWith(slot + ":")) FeatureCache.Remove(k);
+            NameCache.Remove(slot);
+            TypeCache.Remove(slot);
+            string oldKey;
+            if (SlotKey.TryGetValue(slot, out oldKey) && !seen.Contains(oldKey)) LastKnown.Remove(oldKey);
+            SlotKey.Remove(slot);
         }
 
         static string ReadName(Channel ch, byte dev)
@@ -329,6 +369,8 @@ namespace BatteryInfo
         // ---- Публічний API ----
         static readonly Dictionary<string, string> NameCache = new Dictionary<string, string>();
         static readonly Dictionary<string, int> TypeCache = new Dictionary<string, int>();
+        static readonly Dictionary<string, string> SlotUnit = new Dictionary<string, string>(); // слот -> unit ID ("" = нема)
+        static readonly Dictionary<string, string> SlotKey = new Dictionary<string, string>();  // слот -> DeviceBattery.Key
         static readonly Dictionary<string, DeviceBattery> LastKnown = new Dictionary<string, DeviceBattery>();
         static readonly TimeSpan StaleLimit = TimeSpan.FromHours(2);
 
@@ -352,27 +394,39 @@ namespace BatteryInfo
 
                     for (byte dev = 1; dev <= 6; dev++)
                     {
-                        string key = "lg:" + dev;
-                        if (seen.Contains(key)) continue;
+                        string slot = SlotOf(ch, dev);
+                        bool known = SlotKey.ContainsKey(slot);
+                        string unit;
+                        if (!ReadUnitId(ch, dev, known ? 3 : 1, out unit)) continue;
+                        string prevUnit;
+                        if (SlotUnit.TryGetValue(slot, out prevUnit) && prevUnit != (unit ?? "")) ForgetSlot(slot, seen);
+                        SlotUnit[slot] = unit ?? "";
+
                         int pct; bool chg;
-                        if (!ReadBattery(ch, dev, LastKnown.ContainsKey(key), out pct, out chg)) continue;
+                        if (!ReadBattery(ch, dev, known, out pct, out chg)) continue;
 
                         string name;
-                        if (!NameCache.TryGetValue(key, out name) || name == null)
+                        if (!NameCache.TryGetValue(slot, out name))
                         {
-                            name = ReadName(ch, dev) ?? "Logitech";
-                            NameCache[key] = name;
+                            name = ReadName(ch, dev);
+                            if (name != null) NameCache[slot] = name;
                         }
                         int type;
-                        if (!TypeCache.TryGetValue(key, out type) || type < 0)
+                        if (!TypeCache.TryGetValue(slot, out type) || type < 0)
                         {
                             type = ReadType(ch, dev);
-                            TypeCache[key] = type;
+                            TypeCache[slot] = type;
                         }
+                        // старі пристрої без unit ID розрізняємо лише за номером слота
+                        string key = unit != null ? "lg:" + unit : "lg:slot" + dev;
+                        if (name == null) name = "Logitech";
+                        if (seen.Contains(key)) continue;
+                        SlotKey[slot] = key;
                         seen.Add(key);
                         var d = new DeviceBattery
                         {
                             Key = key,
+                            LegacyKey = "lg:" + dev,
                             Name = name,
                             Kind = DeviceClassifier.FromHidpp(type, name),
                             Percent = pct,

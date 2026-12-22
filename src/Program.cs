@@ -30,7 +30,7 @@ namespace BatteryInfo
                 foreach (var d in BluetoothBattery.Read())
                     sb.AppendLine("BT  " + d.Name + " [" + d.Kind + "] " + d.Percent + "%  " + d.Key);
                 foreach (var d in LogitechBattery.Read())
-                    sb.AppendLine("LG  " + d.Name + " [" + d.Kind + "] " + d.Percent + "% charging=" + d.Charging + " stale=" + d.Stale);
+                    sb.AppendLine("LG  " + d.Name + " [" + d.Kind + "] " + d.Percent + "% charging=" + d.Charging + " stale=" + d.Stale + "  " + d.Key);
                 if (LogitechBattery.LastError != null) sb.AppendLine("LG error: " + LogitechBattery.LastError);
                 string path = args.Length > 1 ? args[1] : "dump.txt";
                 System.IO.File.WriteAllText(path, sb.ToString());

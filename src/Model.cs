@@ -8,6 +8,7 @@ namespace BatteryInfo
     public class DeviceBattery
     {
         public string Key;          // стабільний ідентифікатор
+        public string LegacyKey;    // ідентифікатор з v1.0.0 (перенесення прихованих пристроїв)
         public string Name;
         public DeviceKind Kind;
         public int Percent;         // 0..100, -1 = невідомо
